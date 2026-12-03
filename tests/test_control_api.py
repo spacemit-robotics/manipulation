@@ -43,10 +43,16 @@ class HandDeadlineTests(unittest.TestCase):
             args = SimpleNamespace(
                 plan=None, positions=[0.2], duration=1.0, channel="gripper", delta=0.01
             )
-            for operation in (operator_cli.hand_move, operator_cli.hand_step, operator_cli.hand_grasp):
-                with self.subTest(timeout_s=configured, operation=operation.__name__), patch(
-                    "spacemit_manipulation.client.DeviceClient"
-                ) as factory, redirect_stdout(io.StringIO()):
+            for operation in (
+                operator_cli.hand_move,
+                operator_cli.hand_step,
+                operator_cli.hand_grasp,
+            ):
+                with (
+                    self.subTest(timeout_s=configured, operation=operation.__name__),
+                    patch("spacemit_manipulation.client.DeviceClient") as factory,
+                    redirect_stdout(io.StringIO()),
+                ):
                     client = factory.return_value.__enter__.return_value
                     client.state.return_value = dict(
                         effector_positions=[0.5], effector_holding=False, effector_loads=[0]
@@ -101,7 +107,9 @@ class ControlApiTests(unittest.TestCase):
         )
         output = io.StringIO()
         with redirect_stdout(output):
-            operator_cli.hand_move(context, SimpleNamespace(plan=None, positions=[0.2], duration=11))
+            operator_cli.hand_move(
+                context, SimpleNamespace(plan=None, positions=[0.2], duration=11)
+            )
         self.assertIn("'status': 'unverified'", output.getvalue())
         self.assertIn("execution time elapsed", output.getvalue())
         self.assertNotIn("'status': 'succeeded'", output.getvalue())
@@ -206,10 +214,13 @@ class ControlApiTests(unittest.TestCase):
         ) as client:
             # The arm stays still; the tool target is scheduled after this request expires.
             # This exercises the service deadline latch without a timing race on a short point move.
-            with self.assertRaisesRegex(DeviceCommandError, "deadline exceeded"):
+            with self.assertRaisesRegex(DeviceCommandError, "deadline exceeded") as failure:
                 client.move_arm_trajectory(
                     [0, 0.01], [[0, 0], [0, 0]], effector_schedule=[(0.5, [0.2], 0.1)], timeout=0.2
                 )
+            self.assertTrue(failure.exception.latched)
+            self.assertTrue(client.state()["latched"])
+            self.assertEqual(client.diagnose()["deadline_operation"], "arm_trajectory")
             self.assertEqual(client.hold_arm()["status"], "succeeded")
             self.assertEqual(client.hold_effector()["status"], "succeeded")
             for operation in (
@@ -219,13 +230,18 @@ class ControlApiTests(unittest.TestCase):
                 client.disable_effector,
                 lambda: client.jog_arm(0, 0.01),
             ):
-                with self.assertRaisesRegex(DeviceCommandError, "deadline latched"):
+                with self.assertRaisesRegex(DeviceCommandError, "deadline latched") as refused:
                     operation()
+                self.assertTrue(refused.exception.rejected and refused.exception.latched)
             state = client.state()
+            self.assertTrue(state["latched"])
             self.assertTrue(state["enabled"])
             self.assertTrue(state["effector_enabled"])
             self.assertEqual(state["joints_rad"], [0, 0])
             self.assertEqual(state["effector_positions"], [1])  # A Mock hand rests open.
+        with DeviceClient(CLI, self.filename) as client:
+            self.assertFalse(client.state()["latched"])
+            self.assertEqual(client.jog_arm(0, 0.01)["status"], "succeeded")
 
     def test_read_only_permission_cannot_be_overridden_in_a_request(self):
         with DeviceClient(CLI, self.filename, allow_motion=False) as client:

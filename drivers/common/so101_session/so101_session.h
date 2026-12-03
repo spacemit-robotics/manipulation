@@ -17,6 +17,7 @@ struct feetech_bus;
 
 namespace spacemit::manipulation::so101 {
 constexpr size_t kArmJoints = 5;
+constexpr int kEnableTravelReserveTicks = 8;
 constexpr double kSpeedTickRadS = 6.28318530717958647692 / 4096.0;
 // Status bit 5: overload protection is active and output is limited to Overload_Torque.
 constexpr uint8_t kOverloadError = 0x20;
@@ -37,6 +38,8 @@ struct Settings {
     std::array<uint8_t, kArmJoints> ids{{1, 2, 3, 4, 5}};
     uint8_t gripper_id = 6;
     double maximum_velocity = 1.0;
+    int enable_limit_tolerance_ticks = 0;
+    bool recover_start_position = false;
     bool arm_calibrated = false;
     std::array<Calibration, kArmJoints> calibration{};
     bool gripper_calibrated = false;
@@ -48,6 +51,7 @@ struct Settings {
 
 struct Sample {
     int position = 0;
+    int goal_position = 0;
     int offset = 0;
     int minimum = 0;
     int maximum = 4095;

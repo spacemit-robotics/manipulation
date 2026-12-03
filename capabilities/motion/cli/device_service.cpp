@@ -113,20 +113,22 @@ std::string DeviceCapabilitiesJson(const m::DeviceSession& session) {
     return out.str() + "]}";
 }
 
-std::string DeviceStateJson(m::DeviceSession& session) {
+std::string DeviceStateJson(m::DeviceSession& session, const std::string& deadline_operation) {
     const auto arm = session.ReadArm();
     std::string data = "{\"joints_rad\":" + Values(arm.joints_rad) +
             ",\"enabled\":" + (arm.enabled ? "true" : "false") +
             ",\"position_mode\":" + (arm.position_mode ? "true" : "false") +
             ",\"moving\":" + (arm.moving ? "true" : "false") +
-            ",\"fault\":" + (arm.fault ? "true" : "false") +
-            ",\"latched\":" + (session.Latched() ? "true" : "false") +
+            ",\"fault\":" + (arm.fault ? "true" : "false") + ",\"latched\":" +
+            (session.Latched() || !deadline_operation.empty() ? "true" : "false") +
             ",\"firmware\":" + Quote(arm.firmware) +
             ",\"arm_sample_id\":" + std::to_string(arm.sample_id) +
             ",\"source_time_s\":" + std::to_string(arm.source_time_s);
+    if (!deadline_operation.empty()) data += ",\"deadline_operation\":" + Quote(deadline_operation);
     data += ",\"joint_reference_verified\":" +
-            std::string(arm.joint_reference_verified.has_value() ?
-                            (*arm.joint_reference_verified ? "true" : "false") : "null");
+            std::string(arm.joint_reference_verified.has_value()
+                            ? (*arm.joint_reference_verified ? "true" : "false")
+                            : "null");
     if (!arm.controller_limits.empty())
         data += ",\"controller_limits\":" + Limits(arm.controller_limits);
     if (session.HasEffector()) {
@@ -154,6 +156,7 @@ int ServeDevice(m::DeviceSession& session, bool allow_motion, bool allow_enable,
     std::deque<YAML::Node> pending;
     std::atomic<bool> stopped{false};
     std::atomic<std::uint64_t> cancelled{0}, active{0};
+    std::string deadline_operation;
     auto respond_json = [&](std::uint64_t id, bool ok, const std::string& data,
                                 const std::string& extra = "") {
         std::lock_guard<std::mutex> guard(output_mutex);
@@ -168,8 +171,8 @@ int ServeDevice(m::DeviceSession& session, bool allow_motion, bool allow_enable,
     // rejected: refused before anything was written. latched: the session needs a reconnect.
     auto fail = [&](std::uint64_t id, const std::string& message, bool rejected) {
         respond_json(id, false, Quote(message),
-                std::string(",\"rejected\":") + (rejected ? "true" : "false") +
-                        ",\"latched\":" + (session.Latched() ? "true" : "false"));
+                std::string(",\"rejected\":") + (rejected ? "true" : "false") + ",\"latched\":" +
+                        (session.Latched() || !deadline_operation.empty() ? "true" : "false"));
     };
     std::cout << "{\"v\":1,\"event\":\"ready\",\"motion_allowed\":";
     std::cout << (allow_motion ? "true" : "false");
@@ -239,7 +242,6 @@ int ServeDevice(m::DeviceSession& session, bool allow_motion, bool allow_enable,
         cancelled = active.load();
         changed.notify_one();
     });
-    bool deadline_latched = false;
     while (!stopped && !interrupted()) {
         YAML::Node request;
         {
@@ -280,16 +282,19 @@ int ServeDevice(m::DeviceSession& session, bool allow_motion, bool allow_enable,
                 return stopped || interrupted() || cancelled == id || Now() >= deadline;
             };
             std::string data;
+            const bool read_only = op == "capabilities" || op == "state" || op == "diagnose";
             if (op == "capabilities") {
                 data = DeviceCapabilitiesJson(session);
             } else if (op == "state" || op == "diagnose") {
                 if (op == "diagnose") session.Diagnose();
-                data = DeviceStateJson(session);
+                data = DeviceStateJson(session, deadline_operation);
             } else {
                 const bool holding = op == "arm_hold" || op == "effector_hold";
-                if (!allow_motion || (deadline_latched && !holding)) {
-                    throw std::runtime_error("motion forbidden or deadline latched");
-                }
+                if (!allow_motion)
+                    throw m::CommandRejected("motion forbidden on a read-only connection");
+                if (!deadline_operation.empty() && !holding)
+                    throw m::CommandRejected(
+                            deadline_operation + " deadline latched; reconnect before motion");
                 if (op == "enable") {
                     if (!allow_enable)
                         throw std::runtime_error("enable requires explicit --enable permission");
@@ -402,7 +407,8 @@ int ServeDevice(m::DeviceSession& session, bool allow_motion, bool allow_enable,
                 }
             }
             if (Now() >= deadline) {
-                deadline_latched = true;
+                if (read_only) throw std::runtime_error(op + " deadline exceeded");
+                if (deadline_operation.empty()) deadline_operation = op;
                 throw std::runtime_error("deadline exceeded; do not replay or infer physical stop");
             }
             respond_json(id, true, data);

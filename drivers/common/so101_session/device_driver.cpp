@@ -17,7 +17,9 @@ void CheckKeys(const DriverOptions& options, const std::set<std::string>& allowe
 }
 
 so101::Settings ArmSettings(const DeviceConfig& config, const DriverOptions& options) {
-    CheckKeys(options, {"port", "arm_ids", "arm_calibration", "max_velocity_rad_s"});
+    CheckKeys(options,
+            {"port", "arm_ids", "arm_calibration", "max_velocity_rad_s",
+                    "enable_limit_tolerance_ticks", "recover_start_position"});
     DeviceDefinition definition;
     definition.arm = config;
     return so101::Parse(definition, options);

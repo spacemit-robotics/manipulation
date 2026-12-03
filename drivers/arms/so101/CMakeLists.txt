@@ -14,7 +14,7 @@ install(TARGETS manipulation_feetech_bus EXPORT manipulationTargets
 target_sources(manipulation_drivers PRIVATE so101_arm.cpp
     ../../common/so101_session/so101_session.cpp ../../common/so101_session/device_driver.cpp
     ../../effectors/so101_gripper/so101_gripper.cpp)
-target_include_directories(manipulation_drivers PRIVATE ../../common/so101_session)
+target_include_directories(manipulation_drivers PRIVATE ../../common/so101_session ../../../core)
 target_link_libraries(manipulation_drivers PRIVATE manipulation_feetech_bus yaml-cpp)
 manipulation_register_device(RegisterSo101Device)
 install(PROGRAMS tools/calibrate.py DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME so101-calibrate)

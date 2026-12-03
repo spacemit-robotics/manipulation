@@ -74,7 +74,7 @@ steps: []
 | --- | --- |
 | 机械臂 `mock`、末端 `mock` | 无 |
 | 机械臂 `nero`、末端 `revo2` | `channel`、`python`、`sdk_root`、`worker`；各自资源标识须为 `agx_<channel>` |
-| 机械臂 `so101` | `port`、`arm_ids`、`arm_calibration`、`max_velocity_rad_s` |
+| 机械臂 `so101` | `port`、`arm_ids`、`arm_calibration`、`max_velocity_rad_s`、`enable_limit_tolerance_ticks`、`recover_start_position` |
 | 末端 `so101_gripper` | `port`、`gripper_id`、`gripper_calibration`、`max_velocity_rad_s`、`grip_load_threshold` |
 | 机械臂 `mujoco_ur5e`、末端 `mujoco_robotiq_2f85` | UR5e 与 Robotiq 2F-85 模型；`mapping_file` 指定仿真映射文件，相对设备配置所在目录解析 |
 | 机械臂 `mujoco_mapped_arm`、末端 `mujoco_mapped_effector` | 自定义模型；选项与型号仿真驱动相同，关节和执行器由映射定义 |
@@ -241,6 +241,8 @@ steps: []
 | | `arm_calibration` | 机械臂校准文件，模板默认 `so101_calibration.json`；配置中省略时只能读取状态 |
 | | `gripper_calibration` | 夹爪校准文件，模板默认 `so101_gripper_calibration.json`；配置夹爪时必填 |
 | | `max_velocity_rad_s` | 速度倍率为 1 时的关节速度，`0.01–3.6`，默认 `1.0` |
+| | `enable_limit_tolerance_ticks` | 上扭矩保持当前位置和单关节向内点动时允许的起点误差，整数 `0–8` ticks，默认 `0`。需提供机械臂校准。仅适用于示教行程的前四轴，超限反馈距两个示教端点至少 8 ticks。运动目标和到位反馈须处于软件限位内 |
+| | `recover_start_position` | 从静止姿态使能，默认 `false`。需要机械臂校准，五轴须全部失能或全部使能。前四轴允许小幅越界，回收目标与起点最多相差 32 ticks；仍在硬行程内时原位保持，超出时低速回收。腕部旋转轴只要在校准和舵机硬行程内，就保持实测角度。首次运动的目标须在软件限位内 |
 | | `grip_load_threshold` | 判定夹住的最小负载，`1–1000`（额定输出的 0.1%），默认 `100` |
 
 **Nero / Revo2**：
@@ -371,6 +373,7 @@ steps: []
 | `joint-step`、`joint-move`、`pose-move`、`line-move` 逐点执行 | `max(10, arm.timeout_s + 5)` |
 | `hand-move`、`hand-step`、`hand-grasp` | `max(10, effector.timeout_s + 5)` |
 
+- **请求超时**。在 `manipulation-device serve` 会话中，已分派的运动请求超过请求期限时，状态会报告 `latched` 和 `deadline_operation`。仍可读取反馈、请求保持。先确认设备停稳和夹爪是否持物，排除原因并重新连接后再运动。不要自动重发。只读请求单独超时不会触发这项锁定。
 - **请求预算**：在动作期限之外至少预留 5 秒用于反馈读取与停止确认，满足完成条件即返回。设备仍按配置的动作期限超时。单次请求最长 180 s，表中的机械臂点位命令要求 `arm.timeout_s ≤ 175 s`。
 - **时长预检**：驱动提供关节速度上限时，`joint-move` 和 `pose-move` 按实测位置、速度上限和配置到位容差估算最短时长；超过 `arm.timeout_s` 的目标在下发前拒绝。
 - **整组到位**：`joint-move` 须全部关节在目标容差内且全臂静止，并由连续三个新鲜反馈确认；仅静止不代表完成。

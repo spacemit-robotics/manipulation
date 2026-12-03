@@ -57,7 +57,15 @@ class ServoBus:
         self.drop_goals = False
         self.stall = {}  # motor ID -> encoder position where an object blocks a goal
         self.goal_bias = {}  # motor ID -> stable position error under load, in encoder ticks
+        self.next_goal_samples = {}  # motor ID -> transient feedback after its next goal write
+        self.goal_samples = {}
         self.disable_on_goal = set()  # motor IDs that lose torque after a target is accepted
+        self.enable_on_goal = set()
+        self.release_after_enabled_feedback = set()
+        self.replace_enabled_goal_in_feedback = {}
+        self.follow_goal_on_enable = set()
+        self.moving_flag_on_staged_goal = set()
+        self.displacement_on_staged_goal = {}
         self.response_delay = 0
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -95,6 +103,22 @@ class ServoBus:
                     self.writes.append((motor_id, address, data))
                     if not (address == 42 and self.drop_goals):  # Acknowledged even when lost.
                         self.registers[motor_id][address : address + len(data)] = data
+                        if address == 40 and data[0] and motor_id in self.follow_goal_on_enable:
+                            goal = int.from_bytes(self.registers[motor_id][42:44], "little")
+                            self.word(motor_id, 56, self.stall.get(motor_id, goal))
+                            self.registers[motor_id][66] = 0
+                        if address == 42 and not self.registers[motor_id][40]:
+                            if motor_id in self.moving_flag_on_staged_goal:
+                                self.registers[motor_id][66] = 1
+                            if motor_id in self.displacement_on_staged_goal:
+                                position = int.from_bytes(self.registers[motor_id][56:58], "little")
+                                self.word(
+                                    motor_id,
+                                    56,
+                                    position + self.displacement_on_staged_goal.pop(motor_id),
+                                )
+                        if address == 42 and motor_id in self.enable_on_goal:
+                            self.registers[motor_id][40] = 1
                         if address == 42 and self.registers[motor_id][40]:
                             stop = self.stall.get(motor_id)
                             position = (
@@ -103,12 +127,26 @@ class ServoBus:
                                 else stop
                             )
                             self.word(motor_id, 56, position)
+                            self.goal_samples[motor_id] = iter(
+                                self.next_goal_samples.pop(motor_id, ())
+                            )
                             if motor_id in self.disable_on_goal:
                                 self.registers[motor_id][40] = 0
                     payload = b""
                 elif instruction == 2:
                     address, width = parameters
                     payload = bytes(self.registers[motor_id][address : address + width])
+                    if address == 0 and width == 71 and self.registers[motor_id][40]:
+                        if motor_id in self.release_after_enabled_feedback:
+                            self.release_after_enabled_feedback.remove(motor_id)
+                            self.registers[motor_id][40] = 0
+                        goal = self.replace_enabled_goal_in_feedback.get(motor_id)
+                        if goal is not None:
+                            payload = payload[:42] + goal.to_bytes(2, "little") + payload[44:]
+                    if address == 0 and width == 71 and motor_id in self.goal_samples:
+                        ticks = next(self.goal_samples[motor_id], None)
+                        if ticks is not None:
+                            payload = payload[:56] + ticks.to_bytes(2, "little") + payload[58:]
                 else:
                     return
                 body = bytes([motor_id, len(payload) + 2, 0]) + payload
@@ -247,7 +285,9 @@ class So101Tests(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 1.0)
             self.assertEqual(result["status"], "succeeded")
             self.assertIn("target_reached", result["detail"])
-        self.assertEqual([(motor_id, address) for motor_id, address, _ in self.bus.writes], [(1, 42)])
+        self.assertEqual(
+            [(motor_id, address) for motor_id, address, _ in self.bus.writes], [(1, 42)]
+        )
         self.assertEqual(int.from_bytes(self.bus.registers[1][56:58], "little"), 2081)
         self.assertEqual(int.from_bytes(self.bus.registers[3][56:58], "little"), 2826)
         for motor_id, goal in other_goals.items():
@@ -358,6 +398,313 @@ class So101Tests(unittest.TestCase):
         self.assertIn("elbow_flex at", message)
         self.assertNotIn("shoulder_pan", message)
         self.assertFalse(any(address == 40 for _, address, _ in self.bus.writes))
+
+    def test_enable_tolerance_holds_the_measured_pose_but_keeps_target_limits(self):
+        self.plan["device"]["options"]["enable_limit_tolerance_ticks"] = 8
+        elbow = self.plan["device"]["arm"]["joints"][2]
+        elbow["maximum_rad"] = 3000 * (2 * math.pi / 4095) - math.pi
+        self.bus.word(3, 56, 3007)
+        for motor_id in range(1, 7):
+            self.bus.registers[motor_id][40] = 0
+        self.save()
+        with self.client() as client:
+            before = client.state()
+            client.enable_arm()
+            self.assertTrue(client.state()["enabled"])
+            self.assertEqual(self.bus.registers[6][40], 0)
+            writes_before = len(self.bus.writes)
+            with self.assertRaisesRegex(DeviceCommandError, "target outside joint limits"):
+                client.move_arm(before["joints_rad"], 0.1)
+            self.assertEqual(len(self.bus.writes), writes_before)
+            target = list(before["joints_rad"])
+            target[2] = 2985 * (2 * math.pi / 4095) - math.pi
+            self.assertEqual(client.move_arm(target, 0.1)["status"], "succeeded")
+
+    def test_enable_tolerance_rejects_large_drift_and_keeps_a_taught_reserve(self):
+        self.plan["device"]["options"]["enable_limit_tolerance_ticks"] = 8
+        self.plan["device"]["arm"]["joints"][2]["maximum_rad"] = (
+            3000 * (2 * math.pi / 4095) - math.pi
+        )
+        for motor_id in range(1, 7):
+            self.bus.registers[motor_id][40] = 0
+        for position, taught_maximum in ((3009, 3800), (3007, 3014), (3007, 3006)):
+            with self.subTest(position=position, taught_maximum=taught_maximum):
+                self.bus.word(3, 56, position)
+                self.arm_calibration["elbow_flex"]["range_max"] = taught_maximum
+                self.save()
+                with self.client() as client:
+                    with self.assertRaisesRegex(DeviceCommandError, "elbow_flex at"):
+                        client.enable_arm()
+                self.assertEqual(self.bus.writes, [])
+
+    def test_startup_recovery_from_outside_taught_limit_uses_only_inward_ram_goals(self):
+        tick_rad = 2 * math.pi / 4095
+        self.plan["device"]["options"]["recover_start_position"] = "true"
+        self.plan["device"]["arm"]["joints"][1]["minimum_rad"] = 860.75 * tick_rad - math.pi
+        self.plan["device"]["arm"]["joints"][2]["maximum_rad"] = 3051.25 * tick_rad - math.pi
+        self.arm_calibration["shoulder_lift"]["range_min"] = 845
+        self.arm_calibration["elbow_flex"]["range_max"] = 3067
+        self.bus.word(2, 9, 845)
+        self.bus.word(3, 11, 3067)
+        self.bus.word(2, 56, 852)
+        self.bus.word(3, 56, 3070)
+        for motor in range(1, 7):
+            self.bus.registers[motor][40] = 0
+        self.bus.follow_goal_on_enable = set(range(1, 6))
+        self.bus.moving_flag_on_staged_goal = {2, 3}
+        self.save()
+        with self.client() as client:
+            client.enable_arm()
+            state = client.state()
+            self.assertTrue(state["enabled"])
+            position = [round((q + math.pi) / tick_rad) for q in state["joints_rad"]]
+            self.assertEqual(position[1:3], [852, 3043])
+            self.assertEqual(position[0], 2048)
+        goals = {
+            motor: int.from_bytes(data[:2], "little")
+            for motor, address, data in self.bus.writes
+            if address == 42
+        }
+        self.assertEqual([address for _, address, _ in self.bus.writes], [42] * 5 + [40] * 5)
+        self.assertEqual([goals[2], goals[3]], [852, 3043])
+        self.assertEqual(self.bus.registers[6][40], 0)
+
+    def prepare_goal_enabled_arm(self):
+        self.gripper()
+        self.plan["device"]["options"]["recover_start_position"] = "true"
+        for motor in range(1, 7):
+            self.bus.registers[motor][40] = 0
+        self.bus.enable_on_goal = set(range(1, 6))
+        self.save()
+
+    def test_startup_rejects_initial_mixed_torque_before_any_goal_write(self):
+        self.prepare_goal_enabled_arm()
+        self.bus.registers[2][40] = 1
+        with self.client() as client:
+            with self.assertRaisesRegex(DeviceCommandError, "partial torque state"):
+                client.enable_arm()
+        self.assertEqual(self.bus.writes, [])
+        self.assertEqual([self.bus.registers[i][40] for i in range(1, 7)], [0, 1, 0, 0, 0, 0])
+
+    def test_startup_accepts_all_servos_enabling_on_verified_hold_targets(self):
+        self.prepare_goal_enabled_arm()
+        with self.client() as client:
+            client.enable_arm()
+            state = client.state()
+            self.assertTrue(state["enabled"])
+            self.assertFalse(state["moving"] or state["latched"] or state["effector_enabled"])
+        self.assertEqual(
+            [(i, addr) for i, addr, _ in self.bus.writes], [(i, 42) for i in range(1, 6)]
+        )
+
+    def test_startup_confirms_inward_recovery_already_started_by_goal(self):
+        self.prepare_goal_enabled_arm()
+        self.arm_calibration["elbow_flex"]["range_max"] = 3067
+        self.plan["device"]["arm"]["joints"][2]["maximum_rad"] = (
+            3051.25 * (2 * math.pi / 4095) - math.pi
+        )
+        self.bus.word(3, 11, 3067)
+        self.bus.word(3, 56, 3070)
+        self.save()
+        with self.client() as client:
+            client.enable_arm()
+            self.assertFalse(client.state()["latched"])
+        self.assertEqual(int.from_bytes(self.bus.registers[3][56:58], "little"), 3043)
+        self.assertEqual([addr for _, addr, _ in self.bus.writes], [42] * 5)
+
+    def test_auto_enable_rejects_mixed_torque_drift_and_changed_goal(self):
+        for case, detail in (("partial", "partial"), ("drift", "path"), ("goal", "goal")):
+            with self.subTest(case=case):
+                self.prepare_goal_enabled_arm()
+                self.bus.goal_bias.clear()
+                self.bus.replace_enabled_goal_in_feedback.clear()
+                self.bus.writes.clear()
+                if case == "partial":
+                    self.bus.enable_on_goal = {1}
+                elif case == "drift":
+                    self.bus.goal_bias[1] = 4
+                else:
+                    self.bus.replace_enabled_goal_in_feedback[1] = 1200
+                with self.client() as client:
+                    with self.assertRaisesRegex(DeviceCommandError, detail):
+                        client.enable_arm()
+                    self.assertTrue(client.state()["latched"])
+                self.assertFalse(
+                    any(addr == 40 or motor == 6 for motor, addr, _ in self.bus.writes)
+                )
+
+    def test_torque_loss_during_startup_confirmation_never_reenergizes_released_axis(self):
+        self.prepare_goal_enabled_arm()
+        self.bus.release_after_enabled_feedback = {2}
+        with self.client() as client:
+            with self.assertRaisesRegex(DeviceCommandError, "lost healthy enabled feedback"):
+                client.enable_arm()
+            self.assertTrue(client.state()["latched"])
+        self.assertEqual([addr for motor, addr, _ in self.bus.writes if motor == 2], [42])
+        self.assertFalse(self.bus.registers[2][40])
+        self.assertFalse(any(motor == 6 for motor, _, _ in self.bus.writes))
+
+    def test_startup_recovery_already_enabled_at_the_servo_limit(self):
+        tick_rad = 2 * math.pi / 4095
+        self.plan["device"]["options"]["recover_start_position"] = "true"
+        self.plan["device"]["arm"]["joints"][2]["maximum_rad"] = 3051.25 * tick_rad - math.pi
+        self.arm_calibration["elbow_flex"]["range_max"] = 3067
+        self.bus.word(3, 11, 3067)
+        self.bus.word(3, 56, 3067)
+        self.save()
+        with self.client() as client:
+            client.enable_arm()
+            state = client.state()
+            self.assertEqual(round((state["joints_rad"][2] + math.pi) / tick_rad), 3067)
+            self.assertEqual([address for _, address, _ in self.bus.writes], [42] * 5)
+            for motor, address, command in self.bus.writes:
+                if motor == 3 and address == 42:
+                    self.assertEqual(int.from_bytes(command[:2], "little"), 3067)
+            with self.assertRaisesRegex(DeviceCommandError, "target outside joint limits"):
+                client.follow_arm(state["joints_rad"], 0.2)
+            target = list(state["joints_rad"])
+            target[2] = 3000 * tick_rad - math.pi
+            self.assertEqual(client.follow_arm(target, 0.2)["status"], "succeeded")
+            self.assertEqual(int.from_bytes(self.bus.registers[3][56:58], "little"), 3000)
+
+    def test_roll_can_hold_its_measured_start_and_move_back_into_software_travel(self):
+        self.gripper()
+        options = self.plan["device"]["options"]
+        self.plan["device"]["arm"]["joints"][4].update(minimum_rad=-2.7, maximum_rad=2.8)
+        self.arm_calibration["wrist_roll"].update(range_min=0, range_max=4095)
+        self.bus.word(5, 9, 0)
+        self.bus.word(5, 11, 4095)
+        for start in (3965, 125, 4095):
+            with self.subTest(start=start):
+                self.bus.word(5, 56, start)
+                for motor in range(1, 6):
+                    self.bus.registers[motor][40] = 0
+                self.bus.writes.clear()
+                options["recover_start_position"] = "false"
+                self.save()
+                with self.client() as client:
+                    with self.assertRaisesRegex(DeviceCommandError, "wrist_roll at"):
+                        client.enable_arm()
+                self.assertFalse(self.bus.writes)
+                options["recover_start_position"] = "true"
+                self.save()
+                with self.client() as client:
+                    client.enable_arm()
+                    state = client.state()
+                    self.assertTrue(state["enabled"])
+                    self.assertFalse(state["moving"] or state["latched"])
+                    self.assertAlmostEqual(
+                        state["joints_rad"][4], start * (2 * math.pi / 4095) - math.pi
+                    )
+                    self.assertEqual(
+                        [
+                            int.from_bytes(data[:2], "little")
+                            for motor, address, data in self.bus.writes
+                            if motor == 5 and address == 42
+                        ],
+                        [start],
+                    )
+                    self.assertFalse(any(motor == 6 for motor, _, _ in self.bus.writes))
+                    with self.assertRaisesRegex(DeviceCommandError, "target outside joint limits"):
+                        client.follow_arm(state["joints_rad"], 0.2)
+                    delta = math.copysign(2.6, state["joints_rad"][4]) - state["joints_rad"][4]
+                    self.assertEqual(client.jog_arm(4, delta, 0.15)["status"], "succeeded")
+
+        self.arm_calibration["wrist_roll"]["range_max"] = 3950
+        self.bus.word(5, 11, 3950)
+        self.bus.word(5, 56, 3965)
+        self.bus.writes.clear()
+        self.save()
+        with self.client() as client:
+            with self.assertRaisesRegex(DeviceCommandError, "wrist_roll at"):
+                client.enable_arm()
+        self.assertFalse(self.bus.writes)
+
+    def test_startup_recovery_can_hold_after_reentering_the_hardware_travel(self):
+        tick_rad = 2 * math.pi / 4095
+        self.plan["device"]["options"]["recover_start_position"] = "true"
+        self.plan["device"]["arm"]["joints"][2]["maximum_rad"] = 3051.25 * tick_rad - math.pi
+        self.arm_calibration["elbow_flex"]["range_max"] = 3067
+        self.bus.word(3, 11, 3067)
+        self.bus.word(3, 56, 3070)
+        self.bus.stall[3] = 3067
+        self.save()
+        with self.client() as client:
+            client.enable_arm()
+            self.assertTrue(client.state()["enabled"])
+        elbow_goals = [
+            int.from_bytes(data[:2], "little")
+            for motor, address, data in self.bus.writes
+            if motor == 3 and address == 42
+        ]
+        self.assertEqual(elbow_goals, [3043, 3067])
+
+    def test_startup_recovery_stops_if_encoder_moves_with_staged_goal(self):
+        self.plan["device"]["options"]["recover_start_position"] = "true"
+        self.plan["device"]["arm"]["joints"][2]["maximum_rad"] = (
+            3000.25 * (2 * math.pi / 4095) - math.pi
+        )
+        self.bus.word(3, 56, 3007)
+        for motor in range(1, 7):
+            self.bus.registers[motor][40] = 0
+        self.bus.moving_flag_on_staged_goal = {3}
+        self.bus.displacement_on_staged_goal = {3: 3}
+        self.save()
+        with self.client() as client:
+            with self.assertRaisesRegex(DeviceCommandError, "arm moved while preparing enable"):
+                client.enable_arm()
+        self.assertEqual([address for _, address, _ in self.bus.writes], [42] * 5)
+
+    def test_startup_recovery_rejects_a_large_correction_before_writing(self):
+        self.plan["device"]["options"]["recover_start_position"] = "true"
+        self.plan["device"]["arm"]["joints"][2]["maximum_rad"] = (
+            3000 * (2 * math.pi / 4095) - math.pi
+        )
+        self.bus.word(3, 56, 3030)
+        for motor in range(1, 7):
+            self.bus.registers[motor][40] = 0
+        self.save()
+        with self.client() as client:
+            with self.assertRaisesRegex(DeviceCommandError, "elbow_flex at"):
+                client.enable_arm()
+        self.assertEqual(self.bus.writes, [])
+
+    def test_late_state_read_does_not_lock_out_the_next_jog(self):
+        with self.client() as client:
+            self.bus.response_delay = 0.015
+            with self.assertRaisesRegex(DeviceCommandError, "state deadline exceeded") as failure:
+                client.state(timeout=0.04)
+            self.assertFalse(failure.exception.latched)
+            self.bus.response_delay = 0
+            self.assertFalse(client.state()["latched"])
+            self.assertFalse(self.bus.writes)
+            self.assertEqual(client.jog_arm(0, 0.05)["status"], "succeeded")
+
+    def test_jog_recovers_only_inward_and_must_arrive_inside_limits(self):
+        tick_rad = 2 * math.pi / 4095
+        self.plan["device"]["options"]["enable_limit_tolerance_ticks"] = 8
+        self.plan["device"]["arm"]["joints"][2]["maximum_rad"] = 3000 * tick_rad - math.pi
+        self.save()
+        self.bus.word(3, 56, 3007)
+        self.bus.next_goal_samples[3] = [3007, 3004, 2999]
+        with self.client() as client:
+            self.assertEqual(client.jog_arm(2, -30 * tick_rad, 0.15)["status"], "succeeded")
+        self.assertEqual([(motor, addr) for motor, addr, _ in self.bus.writes], [(3, 42)])
+
+        for samples in ([3008], [3006, 2999, 3001]):
+            with self.subTest(samples=samples), self.client() as client:
+                self.bus.word(3, 56, 3007)
+                self.bus.next_goal_samples[3] = samples
+                with self.assertRaisesRegex(DeviceCommandError, "outside joint limits during jog"):
+                    client.jog_arm(2, -30 * tick_rad, 0.15)
+                self.assertTrue(client.state()["latched"])
+
+        self.bus.word(3, 56, 3009)
+        self.bus.writes.clear()
+        with self.client() as client:
+            with self.assertRaisesRegex(DeviceCommandError, "outside recovery limits"):
+                client.jog_arm(2, -30 * tick_rad, 0.15)
+        self.assertEqual(self.bus.writes, [])
 
     def test_gripper_move_with_the_arm_released_says_to_enable_the_arm(self):
         self.gripper()
@@ -600,7 +947,9 @@ class So101Tests(unittest.TestCase):
         self.assertIsInstance(failure.exception.result, dict)
         self.assertEqual(failure.exception.result["status"], "timed_out")
         self.assertTrue(self.bus.writes)
-        self.assertTrue(all((motor_id, address) == (6, 42) for motor_id, address, _ in self.bus.writes))
+        self.assertTrue(
+            all((motor_id, address) == (6, 42) for motor_id, address, _ in self.bus.writes)
+        )
 
     def test_gripper_opening_or_unchanged_target_cannot_report_a_grasp(self):
         self.gripper()
