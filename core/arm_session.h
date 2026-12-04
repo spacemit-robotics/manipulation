@@ -16,6 +16,13 @@ namespace spacemit::manipulation {
 // by another account (directory, not a symlink, owned by us/root or sticky).
 void PrepareLockDirectory(const std::string& directory);
 
+// Optional driver policy for feedback during an inward single-joint recovery.
+class JointRecoveryFeedback {
+public:
+    virtual ~JointRecoveryFeedback() = default;
+    virtual bool AllowsRecoveryPosition(std::size_t joint, double position_rad) const = 0;
+};
+
 // Serialized, single-writer arm execution. Fault/timeout/stop_unknown latch until
 // a deliberate disconnect/reconnect. A CommandRejected submission leaves state unchanged.
 class ArmSession {
@@ -37,7 +44,8 @@ public:
     CommandResult Hold();
     CommandResult Submit(const JointPoint& point);
     // Native single-joint point: only the selected joint has an arrival target; the whole arm
-    // must still report fresh, healthy, stationary feedback inside its configured limits.
+    // must still report fresh, healthy, stationary feedback inside its configured limits at
+    // arrival.
     CommandResult Jog(std::size_t joint_index, double delta_rad, double speed_scale);
     // Sends the target and completes at once; the next target may start while the arm moves.
     CommandResult Follow(const JointPoint& point);

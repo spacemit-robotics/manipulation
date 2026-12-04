@@ -38,9 +38,9 @@ double Number(const std::string& text) {
     return result;
 }
 
-unsigned Unsigned(const std::string& text, unsigned maximum) {
+unsigned Unsigned(const std::string& text, unsigned maximum, unsigned minimum = 1) {
     const double value = Number(text);
-    Require(value >= 1 && value <= maximum && std::floor(value) == value,
+    Require(value >= minimum && value <= maximum && std::floor(value) == value,
             "invalid integer: " + text);
     return static_cast<unsigned>(value);
 }
@@ -87,24 +87,26 @@ std::string PortRemedy(const std::string& port) {
 [[noreturn]] void ThrowOpenFailure(const std::string& port, int error) {
     std::string reason;
     switch (error) {
-    case ENOENT:
-        reason = "serial port does not exist; the USB adapter is unplugged or the name changed. ";
-        reason += "List candidates with `ls -l /dev/serial/by-id/` and use that full path";
-        break;
-    case EACCES:
-        reason = "serial port is not writable by this user; run `sudo usermod -aG dialout $USER` ";
-        reason += "and log in again, or use the by-id path which needs no extra rule";
-        break;
-    case EBUSY:
-        reason = "serial port is held by another process; close any running `manipulation ";
-        reason += "inspect`, `manipulation-device` or `perceptive_grasp`, then retry";
-        break;
-    case ENODEV:
-        reason = "the motor driver could not open the port";
-        break;
-    default:
-        reason = std::strerror(error);
-        break;
+        case ENOENT:
+            reason = "serial port does not exist; the USB adapter is unplugged or the name "
+                     "changed. ";
+            reason += "List candidates with `ls -l /dev/serial/by-id/` and use that full path";
+            break;
+        case EACCES:
+            reason = "serial port is not writable by this user; run `sudo usermod -aG dialout "
+                     "$USER` ";
+            reason += "and log in again, or use the by-id path which needs no extra rule";
+            break;
+        case EBUSY:
+            reason = "serial port is held by another process; close any running `manipulation ";
+            reason += "inspect`, `manipulation-device` or `perceptive_grasp`, then retry";
+            break;
+        case ENODEV:
+            reason = "the motor driver could not open the port";
+            break;
+        default:
+            reason = std::strerror(error);
+            break;
     }
     // Kept as system_error so callers can still branch on the code; the text carries the remedy.
     throw std::system_error(error, std::generic_category(),
@@ -125,7 +127,8 @@ int JointTicks(double radians) {
 
 Settings Parse(const DeviceDefinition& definition, const DriverOptions& options) {
     const std::set<std::string> keys{"port", "arm_ids", "gripper_id", "arm_calibration",
-            "gripper_calibration", "max_velocity_rad_s", "grip_load_threshold"};
+            "gripper_calibration", "max_velocity_rad_s", "grip_load_threshold",
+            "enable_limit_tolerance_ticks", "recover_start_position"};
     for (const auto& entry : options)
         Require(keys.count(entry.first), "unknown option: " + entry.first);
     Settings settings;
@@ -134,6 +137,12 @@ Settings Parse(const DeviceDefinition& definition, const DriverOptions& options)
     Require(!settings.port.empty(), "port is required");
     settings.gripper_id = Unsigned(Value(options, "gripper_id", "6"), 253);
     settings.maximum_velocity = Number(Value(options, "max_velocity_rad_s", "1.0"));
+    settings.enable_limit_tolerance_ticks = static_cast<int>(Unsigned(
+            Value(options, "enable_limit_tolerance_ticks", "0"), kEnableTravelReserveTicks, 0));
+    const auto recover_start = Value(options, "recover_start_position", "false");
+    Require(recover_start == "false" || recover_start == "true",
+            "recover_start_position must be true or false");
+    settings.recover_start_position = recover_start == "true";
     settings.grip_load_threshold =
             static_cast<int>(Unsigned(Value(options, "grip_load_threshold", "100"), 1000));
     Require(settings.maximum_velocity >= 0.01 && settings.maximum_velocity <= 3.6,
@@ -180,6 +189,10 @@ Settings Parse(const DeviceDefinition& definition, const DriverOptions& options)
         }
         settings.arm_calibrated = true;
     }
+    Require(settings.enable_limit_tolerance_ticks == 0 || settings.arm_calibrated,
+            "enable_limit_tolerance_ticks requires arm calibration");
+    Require(!settings.recover_start_position || settings.arm_calibrated,
+            "recover_start_position requires arm calibration");
     const bool gripper = !definition.effector.channels.empty();
     if (gripper) {
         Require(definition.effector.channels == std::vector<std::string>{"gripper"},
@@ -253,7 +266,8 @@ std::vector<uint8_t> SharedSession::Registers(uint8_t id, uint8_t address, size_
         detail += settings_.port;
         if (address == 0 && count == kRegisters) {
             // This is the first frame of a connection. A silent bus is nearly always the wrong
-            // port, a silent single ID nearly always an unpowered servo; the reply tells them apart.
+            // port, a silent single ID nearly always an unpowered servo; the reply tells them
+            // apart.
             detail += " — either the port is not the servo bus, or that motor is unpowered. ";
             detail += "Confirm the port with `ls -l /dev/serial/by-id/`, then check the motor's ";
             detail += "power LED and its daisy-chain cable";
@@ -279,6 +293,7 @@ Sample SharedSession::Read(uint8_t id) {
     sample.offset = (encoded_offset & 0x800) ? -(encoded_offset & 0x7ff) : encoded_offset;
     sample.position_mode = data[33] == 0;
     sample.enabled = data[40] != 0;
+    sample.goal_position = Word(data, 42);
     sample.position = Word(data, 56);
     sample.moving = data[66] != 0;
     sample.error = data[65];

@@ -61,6 +61,7 @@ void PrepareLockDirectory(const std::string& directory) {
 struct ArmSession::Impl {
     DeviceConfig config;
     std::unique_ptr<Arm> arm;
+    const JointRecoveryFeedback* recovery_feedback = nullptr;
     std::string directory;
     std::vector<std::string> resources;
     std::vector<int> leases;
@@ -74,6 +75,7 @@ struct ArmSession::Impl {
     double tolerance = 0;  // Arrival tolerance of the running command.
     Completion completion = Completion::kArrival;
     std::optional<std::size_t> arrival_joint;
+    std::optional<double> jog_recovery_start;
     bool settling = false;
 };
 
@@ -129,6 +131,7 @@ ArmSession::ArmSession(DeviceConfig config, std::unique_ptr<Arm> arm, std::strin
     Check(std::filesystem::path(lock_directory).is_absolute(), "lock directory must be absolute");
     impl_->config = std::move(config);
     impl_->arm = std::move(arm);
+    impl_->recovery_feedback = dynamic_cast<const JointRecoveryFeedback*>(impl_->arm.get());
     impl_->directory = std::move(lock_directory);
     additional_resources.push_back(impl_->config.resource_id);
     std::sort(additional_resources.begin(), additional_resources.end());
@@ -337,10 +340,22 @@ CommandResult ArmSession::Begin(const JointPoint& final_point, double tolerance_
     Check(!state.fault && state.enabled && state.position_mode && (!state.moving || p.settling),
             "arm must be normal, enabled, stationary and in position mode");
     const double extra_s = extra_time_s(state);  // May refuse the request: before any change.
+    std::optional<double> jog_recovery_start;
+    if (arrival_joint && p.recovery_feedback) {
+        const auto index = *arrival_joint;
+        const auto& limit = p.config.joints[index];
+        const double start = state.joints_rad[index];
+        if (start < limit.minimum_rad || start > limit.maximum_rad) {
+            if (!p.recovery_feedback->AllowsRecoveryPosition(index, start))
+                throw CommandRejected("starting joint position outside recovery limits");
+            jog_recovery_start = start;
+        }
+    }
     p.point = final_point;
     p.tolerance = tolerance_rad;
     p.completion = completion;
     p.arrival_joint = arrival_joint;
+    p.jog_recovery_start = jog_recovery_start;
     p.settling = false;
     p.last_sample = state.sample_id;
     p.settled_samples = 0;
@@ -390,8 +405,9 @@ std::string TimeoutDetail(
     }
     if (missed.empty()) {
         // Every joint is inside tolerance: only the stillness test kept the command open.
-        return detail + ": all joints within tolerance but feedback never settled; "
-                        "the device may be oscillating or its samples stalled";
+        return detail +
+                ": all joints within tolerance but feedback never settled; "
+                "the device may be oscillating or its samples stalled";
     }
     detail += ": " + missed;
     // A joint that will not move against gravity or friction is the usual cause; a small step
@@ -440,7 +456,9 @@ CommandResult ArmSession::Jog(std::size_t joint_index, double delta_rad, double 
                 CheckTarget(point.target_rad, speed_scale);
                 return 0.0;
             },
-            [&] { impl_->arm->SubmitJoint(joint_index, point.target_rad[joint_index], speed_scale); },
+            [&] {
+                impl_->arm->SubmitJoint(joint_index, point.target_rad[joint_index], speed_scale);
+            },
             joint_index);
 }
 
@@ -577,10 +595,20 @@ CommandResult ArmSession::Poll() {
         for (std::size_t i = 0; i < p.point.target_rad.size(); ++i) {
             if (p.arrival_joint) {
                 const auto& limit = p.config.joints[i];
-                Check(state.joints_rad[i] >= limit.minimum_rad &&
-                                state.joints_rad[i] <= limit.maximum_rad,
-                        "arm feedback outside joint limits during jog");
+                const double measured = state.joints_rad[i];
+                if (measured < limit.minimum_rad || measured > limit.maximum_rad) {
+                    Check(i == *p.arrival_joint && p.jog_recovery_start &&
+                                    measured >=
+                                            std::min(*p.jog_recovery_start, limit.minimum_rad) &&
+                                    measured <=
+                                            std::max(*p.jog_recovery_start, limit.maximum_rad) &&
+                                    p.recovery_feedback->AllowsRecoveryPosition(i, measured),
+                            "arm feedback outside joint limits during jog");
+                    within = false;
+                    continue;
+                }
                 if (i != *p.arrival_joint) continue;
+                p.jog_recovery_start.reset();
             }
             within = within && std::abs(state.joints_rad[i] - p.point.target_rad[i]) <= p.tolerance;
         }

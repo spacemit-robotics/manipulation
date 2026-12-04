@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Calibrated SO101 arm, with explicit torque changes and measured holding stops.
 #include "so101_session.h"
+#include "arm_session.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +12,7 @@
 
 namespace spacemit::manipulation::so101 {
 namespace {
-class So101Arm final : public Arm {
+class So101Arm final : public Arm, public JointRecoveryFeedback {
 public:
     So101Arm(DeviceConfig definition, std::shared_ptr<SharedSession> session)
         : definition_(std::move(definition)), session_(std::move(session)) {}
@@ -94,34 +95,95 @@ public:
         RequireCalibration();
         const auto state = Read();
         CheckMode(state);
+        const bool all_released = std::none_of(samples_.begin(), samples_.end(),
+                [](const Sample& sample) { return sample.enabled; });
+        const bool recovery_enabled = session_->Config().recover_start_position;
+        if (recovery_enabled && !state.enabled && !all_released) {
+            // Writing even a hold goal can energize a released STS servo.
+            throw CommandRejected(
+                    "SO101 startup recovery requires all five arm motors "
+                    "enabled or all released; partial torque state");
+        }
+        const bool staging_released = recovery_enabled && all_released;
+        std::array<int, kArmJoints> start{};
         std::vector<int> ticks;
         std::string outside;
+        bool recovering = false;
         for (size_t i = 0; i < kArmJoints; ++i) {
-            const auto joint = OutsideLimits(i, state.joints_rad[i], samples_[i].position);
-            if (!joint.empty()) outside += (outside.empty() ? "" : "; ") + joint;
-            ticks.push_back(samples_[i].position);
+            start[i] = samples_[i].position;
+            ticks.push_back(start[i]);
+            const auto joint = OutsideLimits(i, state.joints_rad[i], start[i]);
+            if (joint.empty()) continue;
+            if (recovery_enabled) {
+                const auto goal = StartupRecoveryGoal(i, start[i]);
+                if (goal) {
+                    // Keep a hardware-valid measured start. The first planned move can
+                    // bring it inside the software range without a separate small jog.
+                    if (!InsideHardwareTravel(i, start[i])) ticks[i] = *goal;
+                    recovering = true;
+                    continue;
+                }
+            }
+            if (!WithinRecoveryTolerance(i, start[i])) {
+                outside += (outside.empty() ? "" : "; ") + joint;
+            }
         }
         if (!outside.empty()) {
             throw CommandRejected("SO101 joints outside their limits: " + outside +
                     ". With torque released, move them inside by hand, or capture "
                     "the travel again");
         }
-        if (state.enabled) return;
-        // Set current positions before torque, preventing a retained old target from restarting.
+        if (state.enabled) {
+            if (recovering) RecoverStart(start, ticks, StartupAction::WriteTargets);
+            return;
+        }
+        // Stage measured holds and any inward recovery goals before enabling torque.
         session_->Target(Ids(), ticks, HoldVelocities());
         const auto prepared = Read();
-        if (prepared.fault || prepared.moving || !prepared.position_mode) {
-            throw std::runtime_error("SO101 state changed while preparing enable");
+        if (prepared.fault || !prepared.position_mode || (!staging_released && prepared.moving)) {
+            throw std::runtime_error(
+                    "SO101 mode, fault or motion state changed while preparing enable");
+        }
+        if (staging_released && prepared.enabled) {
+            // STS3215 firmware can energize a released servo on a goal-position write.
+            // All five goals are already active. Confirm their readback and bounded motion.
+            RecoverStart(start, ticks, StartupAction::VerifyActiveTargets);
+            return;
         }
         for (size_t i = 0; i < kArmJoints; ++i) {
-            if (std::abs(samples_[i].position - ticks[i]) > 2) {
+            // Feetech can report an outstanding goal as moving before torque is on.
+            if (staging_released && samples_[i].enabled) {
+                throw std::runtime_error("SO101 partial torque enable while staging recovery: " +
+                        definition_.joints[i].name);
+            }
+            if (samples_[i].goal_position != ticks[i]) {
+                throw std::runtime_error(
+                        "SO101 staged goal changed: " + definition_.joints[i].name);
+            }
+            if (std::abs(samples_[i].position - start[i]) > 2) {
                 throw std::runtime_error("SO101 arm moved while preparing enable");
             }
+            if (ticks[i] != start[i]) {
+                if (StartupRecoveryGoal(i, samples_[i].position) != ticks[i]) {
+                    throw std::runtime_error(
+                            "SO101 startup recovery goal changed while preparing enable");
+                }
+                continue;
+            }
+            if (recovering && CanHoldStartupPosition(i, samples_[i].position)) continue;
+            if (!OutsideLimits(i, prepared.joints_rad[i], samples_[i].position).empty() &&
+                    !WithinRecoveryTolerance(i, samples_[i].position)) {
+                throw std::runtime_error("SO101 arm left its enabled starting range");
+            }
         }
-        session_->Torque(Ids(), true);
-        const auto after = Read();
-        if (!after.enabled || after.fault)
-            throw std::runtime_error("SO101 arm enable not confirmed");
+        if (recovering) {
+            RecoverStart(start, ticks, StartupAction::EnableTorque);
+        } else {
+            session_->Torque(Ids(), true);
+            const auto after = Read();
+            if (!after.enabled || after.fault)
+                throw std::runtime_error("SO101 arm enable not confirmed");
+        }
     }
 
     void Disable() override {
@@ -181,8 +243,8 @@ public:
             throw CommandRejected("SO101 arm torque is disabled; explicitly enable first");
         const auto& settings = session_->Config();
         // Other joints retain their controller goals, including the static error holding a load.
-        session_->Target({settings.ids[joint_index]}, {target},
-                {settings.maximum_velocity * speed_scale});
+        session_->Target(
+                {settings.ids[joint_index]}, {target}, {settings.maximum_velocity * speed_scale});
     }
 
     bool Hold() override {
@@ -218,6 +280,157 @@ private:
     void CheckMode(const ArmState& state) const {
         if (!state.position_mode || state.fault || state.moving) {
             throw CommandRejected("SO101 requires stationary, fault-free position-mode feedback");
+        }
+    }
+
+    bool AllowsRecoveryPosition(std::size_t index, double radians) const override {
+        if (index == kArmJoints - 1) {
+            // Use the encoder sample directly: tick 4095 is valid feedback (+pi).
+            const int position = samples_[index].position;
+            return session_->Config().recover_start_position &&
+                    radians == JointPosition(position) && InsideHardwareTravel(index, position);
+        }
+        return WithinRecoveryTolerance(index, JointTicks(radians));
+    }
+
+    bool WithinRecoveryTolerance(size_t index, int ticks) const {
+        const auto& settings = session_->Config();
+        const int tolerance = settings.enable_limit_tolerance_ticks;
+        // The roll axis is represented as a full turn instead of a taught travel.
+        if (tolerance == 0 || index == kArmJoints - 1) return false;
+        const auto& calibration = settings.calibration[index];
+        const auto& limits = definition_.joints[index];
+        return ticks >= calibration.minimum + kEnableTravelReserveTicks &&
+                ticks <= calibration.maximum - kEnableTravelReserveTicks &&
+                JointPosition(ticks + tolerance) >= limits.minimum_rad &&
+                JointPosition(ticks - tolerance) <= limits.maximum_rad;
+    }
+
+    std::optional<int> StartupRecoveryGoal(size_t index, int position) const {
+        constexpr int kMaximumCorrectionTicks = 32;
+        if (index == kArmJoints - 1) {
+            // A roll outside its software limits can hold its measured encoder position.
+            // Never generate a correction across the 0/4095 encoder boundary.
+            if (InsideHardwareTravel(index, position)) return position;
+            return std::nullopt;
+        }
+        const auto& calibration = session_->Config().calibration[index];
+        const auto& feedback = samples_[index];
+        const auto& limits = definition_.joints[index];
+        int minimum = JointTicks(limits.minimum_rad);
+        int maximum = JointTicks(limits.maximum_rad);
+        if (JointPosition(minimum) < limits.minimum_rad) ++minimum;
+        if (JointPosition(maximum) > limits.maximum_rad) --maximum;
+        minimum = std::max({minimum, calibration.minimum, feedback.minimum});
+        maximum = std::min({maximum, calibration.maximum, feedback.maximum});
+        if (maximum - minimum < 2 * kEnableTravelReserveTicks) return std::nullopt;
+        const int goal = std::clamp(
+                position, minimum + kEnableTravelReserveTicks, maximum - kEnableTravelReserveTicks);
+        if (std::abs(goal - position) > kMaximumCorrectionTicks) return std::nullopt;
+        return goal;
+    }
+
+    bool InsideHardwareTravel(size_t index, int position) const {
+        const auto& calibration = session_->Config().calibration[index];
+        const auto& feedback = samples_[index];
+        return position >= std::max(calibration.minimum, feedback.minimum) &&
+                position <= std::min(calibration.maximum, feedback.maximum);
+    }
+
+    bool CanHoldStartupPosition(size_t index, int position) const {
+        return InsideHardwareTravel(index, position) &&
+                (OutsideLimits(index, JointPosition(position), position).empty() ||
+                        StartupRecoveryGoal(index, position).has_value());
+    }
+
+    enum class StartupAction { WriteTargets, EnableTorque, VerifyActiveTargets };
+
+    void CheckStartupTargets(
+            const std::array<int, kArmJoints>& start, const std::vector<int>& goals) const {
+        for (size_t i = 0; i < kArmJoints; ++i) {
+            if (samples_[i].goal_position != goals[i]) {
+                throw std::runtime_error(
+                        "SO101 startup goal changed: " + definition_.joints[i].name);
+            }
+            const int low = std::min(start[i], goals[i]);
+            const int high = std::max(start[i], goals[i]);
+            if (samples_[i].position < low - 2 || samples_[i].position > high + 2) {
+                throw std::runtime_error("SO101 startup recovery left its expected path: " +
+                        definition_.joints[i].name);
+            }
+        }
+    }
+
+    void RecoverStart(const std::array<int, kArmJoints>& start, const std::vector<int>& goals,
+            StartupAction action) {
+        try {
+            switch (action) {
+                case StartupAction::WriteTargets:
+                    session_->Target(Ids(), goals, HoldVelocities());
+                    break;
+                case StartupAction::EnableTorque:
+                    session_->Torque(Ids(), true);
+                    break;
+                case StartupAction::VerifyActiveTargets:
+                    CheckStartupTargets(start, goals);
+                    break;
+            }
+            const auto deadline = Clock::now() + std::chrono::seconds(3);
+            int stationary_samples = 0;
+            auto previous = start;
+            while (Clock::now() < deadline) {
+                const auto state = Read();
+                if (!state.enabled || !state.position_mode || state.fault) {
+                    throw std::runtime_error(
+                            "SO101 startup recovery lost healthy enabled feedback");
+                }
+                CheckStartupTargets(start, goals);
+                bool at_goal = !state.moving;
+                for (size_t i = 0; i < kArmJoints; ++i) {
+                    const int position = samples_[i].position;
+                    at_goal = at_goal && std::abs(position - previous[i]) <= 1 &&
+                            CanHoldStartupPosition(i, position);
+                    previous[i] = position;
+                }
+                if (at_goal && ++stationary_samples == 3) {
+                    std::vector<int> hold(previous.begin(), previous.end());
+                    if (hold != goals) session_->Target(Ids(), hold, HoldVelocities());
+                    return;
+                }
+                if (!at_goal) stationary_samples = 0;
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            std::string detail;
+            for (size_t i = 0; i < kArmJoints; ++i) {
+                const auto& sample = samples_[i];
+                if (start[i] != goals[i] || !CanHoldStartupPosition(i, sample.position)) {
+                    detail += "; " + definition_.joints[i].name +
+                            " measured=" + std::to_string(sample.position) +
+                            " ticks, goal=" + std::to_string(goals[i]) +
+                            " ticks, moving=" + (sample.moving ? "true" : "false");
+                }
+            }
+            throw std::runtime_error(
+                    "SO101 startup did not confirm a stationary hold within the "
+                    "hardware travel" +
+                    detail);
+        } catch (...) {
+            // Stop at the closest position the controller can hold after a partial recovery.
+            try {
+                Read();
+                // A goal write may itself turn torque on. Only hold healthy, energized axes.
+                for (size_t i = 0; i < kArmJoints; ++i) {
+                    const auto& sample = samples_[i];
+                    if (!sample.enabled || !sample.position_mode || sample.fault) continue;
+                    session_->Target({session_->Config().ids[i]},
+                            {std::clamp(sample.position, sample.minimum, sample.maximum)},
+                            {std::min(session_->Config().maximum_velocity, 0.05)});
+                }
+            } catch (...) {
+                throw std::runtime_error(
+                        "SO101 startup recovery failed; holding stop could not be sent");
+            }
+            throw;
         }
     }
 
