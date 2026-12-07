@@ -60,6 +60,48 @@ CODES = {
 }
 
 
+class PositionControlHandoffTests(unittest.TestCase):
+    def test_unvalidated_firmware_is_rejected_before_writing(self):
+        for firmware in ("1.9", "1.20.1"):
+            with self.subTest(firmware=firmware):
+                writes = []
+                connection = Node(
+                    stream=None, pending=None, firmware=firmware, set_mode=writes.append
+                )
+                with self.assertRaisesRegex(RuntimeError, r"requires firmware 1\.20"):
+                    worker.AgxConnection.select_position_control(connection)
+                self.assertEqual(writes, [])
+
+    def test_detects_drift_from_start_and_jumps_between_samples(self):
+        for offsets in ((0.0, 0.4, 0.8, 1.2), (0.0, -0.75, 0.75)):
+            with self.subTest(offsets=offsets):
+                writes = []
+                samples = iter(
+                    dict(
+                        enabled=True,
+                        fault=False,
+                        moving=False,
+                        controller_moving=False,
+                        control_mode=worker.ETHERNET_CONTROL_MODE,
+                        motion_mode=1,
+                        position_mode=index == len(offsets) - 1,
+                        source_time_s=time.time() + 1.0,
+                        joints_rad=[offset * worker.STILL_RAD] + [0.0] * 6,
+                    )
+                    for index, offset in enumerate(offsets)
+                )
+                connection = Node(
+                    stream=None,
+                    pending=None,
+                    firmware=worker.SUPPORTED_FIRMWARE,
+                    sample=lambda: next(samples),
+                    set_mode=writes.append,
+                )
+                with self.assertRaisesRegex(RuntimeError, "stationary CAN handoff"):
+                    worker.AgxConnection.select_position_control(connection)
+                self.assertEqual(writes, ["j"])
+
+
 class NeroIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="nero-adapter-")

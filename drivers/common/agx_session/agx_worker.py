@@ -20,6 +20,8 @@ import threading
 import time
 
 SDK_COMMIT = "e7aef17d54cac80cbaeb1b4110ab3d8f1337a95b"
+# The CAN protocol and motion behavior were validated for this firmware release only.
+SUPPORTED_FIRMWARE = "1.20"
 MAX_FRAME = 1 << 20  # Timed trajectories carry their knots.
 HOLD_SPEED_PERCENT = 5
 # A seven-axis target spans several CAN frames; one may not take effect, and the controller may
@@ -440,8 +442,8 @@ class AgxConnection:
     def diagnose(self):
         result = self.robot.get_firmware(timeout=1.0)
         self.firmware = str((result or {}).get("software_version", "unknown"))
-        if self.firmware != "1.20":
-            raise RuntimeError(f"expected firmware 1.20, received {self.firmware}")
+        if self.firmware != SUPPORTED_FIRMWARE:
+            raise RuntimeError(f"expected firmware {SUPPORTED_FIRMWARE}, received {self.firmware}")
         self.controller_limits = self.read_controller_limits()
         return self.read()
 
@@ -478,7 +480,7 @@ class AgxConnection:
             raise RuntimeError("a stream is still running")
         state = self.read()
         if (
-            self.firmware != "1.20"
+            self.firmware != SUPPORTED_FIRMWARE
             or state["fault"]
             or not state["enabled"]
             or not state["position_mode"]
@@ -497,10 +499,11 @@ class AgxConnection:
         """Transfer a stationary Nero from Ethernet position control to CAN MOVE_J."""
         if self.stream is not None or self.pending is not None:
             raise RuntimeError("finish the active arm command before selecting CAN control")
+        if self.firmware != SUPPORTED_FIRMWARE:
+            raise RuntimeError(f"CAN handoff requires firmware {SUPPORTED_FIRMWARE}")
         before = self.sample()
         if (
-            self.firmware != "1.20"
-            or not before["enabled"]
+            not before["enabled"]
             or before["fault"]
             or before["moving"] is not False
             or before["controller_moving"]
@@ -514,22 +517,28 @@ class AgxConnection:
         ):
             raise RuntimeError("CAN handoff requires Ethernet position control")
 
+        initial_joints = tuple(before["joints_rad"])
+        previous_joints = initial_joints
         self.mode = None
         self.set_mode("j")  # The SDK sends only the mode frame, without a joint target.
         sent_at = time.time()
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:
             state = self.sample()
-            displacement = max(
-                abs(a - b) for a, b in zip(before["joints_rad"], state["joints_rad"])
+            joints = tuple(state["joints_rad"])
+            # Keep the original reference for slow drift, and catch jumps between samples.
+            displaced = any(
+                max(abs(current - initial), abs(current - previous)) > STILL_RAD
+                for current, initial, previous in zip(joints, initial_joints, previous_joints)
             )
             if (
                 state["fault"]
                 or not state["enabled"]
                 or state["moving"]
-                or displacement > STILL_RAD
+                or displaced
             ):
                 raise RuntimeError("arm stopped satisfying the stationary CAN handoff conditions")
+            previous_joints = joints
             if (
                 state["source_time_s"] > sent_at
                 and state["position_mode"]
@@ -544,7 +553,7 @@ class AgxConnection:
         if self.stream is not None:
             raise RuntimeError("a path stream is still running")
         state = self.read()
-        if self.firmware != "1.20" or state["fault"] or state["moving"]:
+        if self.firmware != SUPPORTED_FIRMWARE or state["fault"] or state["moving"]:
             raise RuntimeError("diagnose firmware and stationary normal state before enabling")
         if not self.write(self.robot.enable, timeout=1.0):
             raise RuntimeError("enable not confirmed")
