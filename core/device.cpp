@@ -324,6 +324,19 @@ void DeviceSession::EnableArm() {
     }
 }
 
+void DeviceSession::SelectArmPositionControl() {
+    Ready();
+    try {
+        impl_->arm->SelectPositionControl();
+    } catch (const CommandRejected&) {
+        impl_->latched = impl_->latched || Failed(impl_->arm->GetResult().status);
+        throw;
+    } catch (...) {
+        impl_->latched = true;
+        throw;
+    }
+}
+
 void DeviceSession::DisableArm() {
     Ready();
     try {

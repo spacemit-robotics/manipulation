@@ -40,6 +40,7 @@ public:
     ArmState Diagnose();
     ArmCapabilities GetCapabilities() const;
     void Enable();
+    void SelectPositionControl();
     void Disable();
     CommandResult Hold();
     CommandResult Submit(const JointPoint& point);

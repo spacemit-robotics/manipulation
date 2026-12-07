@@ -103,6 +103,8 @@ public:
 
     void Enable() override { worker_->Call("enable"); }
 
+    void SelectPositionControl() override { worker_->Call("select_position_control"); }
+
     void Submit(const JointPoint& point) override {
         std::ostringstream fields;
         fields << std::setprecision(17) << ",\"speed_scale\":" << point.speed_scale;

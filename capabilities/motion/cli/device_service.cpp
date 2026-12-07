@@ -300,6 +300,11 @@ int ServeDevice(m::DeviceSession& session, bool allow_motion, bool allow_enable,
                         throw std::runtime_error("enable requires explicit --enable permission");
                     session.EnableArm();
                     data = "{\"status\":\"succeeded\"}";
+                } else if (op == "arm_select_position_control") {
+                    if (is_cancelled())
+                        throw m::CommandRejected("position control request cancelled");
+                    session.SelectArmPositionControl();
+                    data = "{\"status\":\"succeeded\"}";
                 } else if (op == "disable") {
                     if (!allow_disable)
                         throw std::runtime_error("disable requires --allow-disable permission");

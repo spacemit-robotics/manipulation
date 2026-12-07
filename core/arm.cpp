@@ -83,6 +83,10 @@ void Arm::Enable() {
     throw CommandRejected("enable unsupported");
 }
 
+void Arm::SelectPositionControl() {
+    throw CommandRejected("position control selection unsupported");
+}
+
 void Arm::Disable() {
     throw CommandRejected("disable unsupported");
 }
@@ -247,6 +251,33 @@ void ArmSession::Enable() {
     } catch (...) {
         impl_->result.status = Result::kFault;
         impl_->result.detail = "enable failed or unconfirmed; inspect before reconnecting";
+        throw;
+    }
+}
+
+void ArmSession::SelectPositionControl() {
+    Ready();
+    const auto before = Read();
+    if (before.fault || !before.enabled || before.moving || before.command_active) {
+        throw CommandRejected("position control selection requires an enabled, stationary arm");
+    }
+    if (before.position_mode) return;
+    bool written = false;
+    try {
+        impl_->arm->SelectPositionControl();
+        written = true;
+        const auto after = Read();
+        Check(after.position_mode && after.enabled && !after.fault && !after.moving,
+                "stationary position control not confirmed");
+    } catch (const CommandRejected&) {
+        if (written) {
+            impl_->result.status = Result::kFault;
+            impl_->result.detail = "position control unconfirmed; inspect before reconnecting";
+        }
+        throw;
+    } catch (...) {
+        impl_->result.status = Result::kFault;
+        impl_->result.detail = "position control unconfirmed; inspect before reconnecting";
         throw;
     }
 }

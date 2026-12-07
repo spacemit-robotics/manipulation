@@ -225,6 +225,10 @@ class DeviceClient:
         """Release arm torque; requires allow_disable and driver support."""
         return self._motion("disable", **kwargs)
 
+    def select_arm_position_control(self, **kwargs):
+        """Select position control explicitly without sending a joint target."""
+        return self._motion("arm_select_position_control", **kwargs)
+
     def enable_effector(self, **kwargs):
         """Explicitly enable the tool; requires allow_effector_enable."""
         return self._motion("effector_enable", **kwargs)

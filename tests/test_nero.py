@@ -39,6 +39,8 @@ CODES = {
     "can_motorfault": "motor",
     "can_armfault": "fault",
     "can_badmode": "mode",
+    "can_ethernet": "ethernet",
+    "can_noack": "noack",
     "can_partial": "part",
     "can_stale": "stale",
     "can_wrongid": "id",
@@ -56,6 +58,48 @@ CODES = {
     "can_lag": "lag",
     "recover": "recover",
 }
+
+
+class PositionControlHandoffTests(unittest.TestCase):
+    def test_unvalidated_firmware_is_rejected_before_writing(self):
+        for firmware in ("1.9", "1.20.1"):
+            with self.subTest(firmware=firmware):
+                writes = []
+                connection = Node(
+                    stream=None, pending=None, firmware=firmware, set_mode=writes.append
+                )
+                with self.assertRaisesRegex(RuntimeError, r"requires firmware 1\.20"):
+                    worker.AgxConnection.select_position_control(connection)
+                self.assertEqual(writes, [])
+
+    def test_detects_drift_from_start_and_jumps_between_samples(self):
+        for offsets in ((0.0, 0.4, 0.8, 1.2), (0.0, -0.75, 0.75)):
+            with self.subTest(offsets=offsets):
+                writes = []
+                samples = iter(
+                    dict(
+                        enabled=True,
+                        fault=False,
+                        moving=False,
+                        controller_moving=False,
+                        control_mode=worker.ETHERNET_CONTROL_MODE,
+                        motion_mode=1,
+                        position_mode=index == len(offsets) - 1,
+                        source_time_s=time.time() + 1.0,
+                        joints_rad=[offset * worker.STILL_RAD] + [0.0] * 6,
+                    )
+                    for index, offset in enumerate(offsets)
+                )
+                connection = Node(
+                    stream=None,
+                    pending=None,
+                    firmware=worker.SUPPORTED_FIRMWARE,
+                    sample=lambda: next(samples),
+                    set_mode=writes.append,
+                )
+                with self.assertRaisesRegex(RuntimeError, "stationary CAN handoff"):
+                    worker.AgxConnection.select_position_control(connection)
+                self.assertEqual(writes, ["j"])
 
 
 class NeroIntegrationTests(unittest.TestCase):
@@ -208,6 +252,44 @@ class NeroIntegrationTests(unittest.TestCase):
             if trace.exists()
             else []
         )
+
+    def test_position_control_selection_is_explicit_and_sends_no_target(self):
+        self.channel("can_ethernet")
+        with DeviceClient(CLI, self.filename, allow_motion=False) as client:
+            self.assertFalse(client.state()["position_mode"])
+            with self.assertRaisesRegex(DeviceCommandError, "read-only"):
+                client.select_arm_position_control()
+        self.assertNotIn("set_motion_mode", self.events())
+
+        with DeviceClient(CLI, self.filename) as client:
+            self.assertFalse(client.state()["position_mode"])
+            self.assertEqual(client.select_arm_position_control()["status"], "succeeded")
+            self.assertTrue(client.state()["position_mode"])
+            client.select_arm_position_control()
+        self.assertEqual(
+            [e for e in self.recorded() if e["op"] == "set_motion_mode"],
+            [{"op": "set_motion_mode", "mode": "j"}],
+        )
+        self.assertFalse({"enable", "move_j", "move_js"} & set(self.events()))
+
+    def test_unconfirmed_position_control_latches_the_connection(self):
+        self.channel("can_noack")
+        with DeviceClient(CLI, self.filename) as client:
+            with self.assertRaisesRegex(DeviceCommandError, "no fresh confirmation") as error:
+                client.select_arm_position_control()
+            self.assertTrue(error.exception.latched)
+            with self.assertRaisesRegex(DeviceCommandError, "latched"):
+                client.select_arm_position_control()
+        self.assertEqual(self.events().count("set_motion_mode"), 1)
+        self.assertFalse({"enable", "move_j", "move_js"} & set(self.events()))
+
+    def test_position_control_selection_refuses_mit_mode(self):
+        self.channel("can_badmode")
+        with DeviceClient(CLI, self.filename) as client:
+            with self.assertRaisesRegex(DeviceCommandError, "requires Ethernet position") as error:
+                client.select_arm_position_control()
+            self.assertTrue(error.exception.rejected)
+            self.assertFalse(client.state()["latched"])
 
     def test_joint_path_streams_one_smooth_motion(self):
         # One continuous move_js stream through every waypoint, without stopping between them;

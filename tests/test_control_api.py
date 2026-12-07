@@ -48,11 +48,12 @@ class HandDeadlineTests(unittest.TestCase):
                 operator_cli.hand_step,
                 operator_cli.hand_grasp,
             ):
-                with (
-                    self.subTest(timeout_s=configured, operation=operation.__name__),
-                    patch("spacemit_manipulation.client.DeviceClient") as factory,
-                    redirect_stdout(io.StringIO()),
-                ):
+                subtest = self.subTest(timeout_s=configured, operation=operation.__name__)
+                with subtest, ExitStack() as patches:
+                    factory = patches.enter_context(
+                        patch("spacemit_manipulation.client.DeviceClient")
+                    )
+                    patches.enter_context(redirect_stdout(io.StringIO()))
                     client = factory.return_value.__enter__.return_value
                     client.state.return_value = dict(
                         effector_positions=[0.5], effector_holding=False, effector_loads=[0]
