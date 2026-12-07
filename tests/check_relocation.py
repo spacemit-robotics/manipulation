@@ -17,6 +17,7 @@ def run(arguments, directory):
     environment.pop("PYTHONPATH", None)
     environment.pop("LD_LIBRARY_PATH", None)
     environment.pop("MANIPULATION_PYTHON", None)
+    environment.pop("MANIPULATION_PREFIX", None)
     result = subprocess.run(
         [str(value) for value in arguments],
         cwd=directory,
@@ -52,16 +53,27 @@ def check(prefix):
         layout = json.loads((moved / ".spacemit-manipulation.json").read_text())
         assert not (moved / layout["bindir"] / "cup-shake").exists()
         assert not (moved / layout["datadir"] / "cup_shake").exists()
-        for name in ("manipulation", "hand-eye", "dice-arena"):
+        for name in ("manipulation", "hand-eye"):
             run([moved / layout["bindir"] / name, "--help"], directory)
         output = run([moved / layout["bindir"] / "manipulation", "demo"], directory)
         assert '"status":"succeeded"' in output, output
-        output = run([moved / layout["bindir"] / "dice-arena", "mock"], directory)
+        app = moved / layout["datadir"] / "dice_arena"
+        legacy = moved / layout["bindir"] / "dice-arena"
+        scripts = ("calibrate.sh", "calibrate_web.sh", "calibration_web_service.sh")
+        if (app / "cup_shake.sh").is_file():
+            assert not legacy.exists()
+            scripts += ("cup_shake.sh", "dice_arena_service.sh")
+            cup_command = ["bash", app / "cup_shake.sh", "mock", "--json"]
+            game_command = ["bash", app / "dice_arena_service.sh"]
+        else:
+            run([legacy, "--help"], directory)
+            cup_command = [legacy, "mock"]
+            game_command = [legacy]
+        output = run(cup_command, directory)
         records = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
         assert sum(record.get("status") == "completed" for record in records) == 3, output
         assert not any(record.get("physical_grip_verified") for record in records)
-        app = moved / layout["datadir"] / "dice_arena"
-        for script in ("calibrate.sh", "calibrate_web.sh", "calibration_web_service.sh"):
+        for script in scripts:
             output = run(["bash", app / script, "--help"], directory)
             assert "usage:" in output.lower(), output
         output = run(
@@ -170,9 +182,7 @@ def check(prefix):
         )
 
         # The installed game runs from the moved prefix with the Mock cup application.
-        output = run(
-            [moved / layout["bindir"] / "dice-arena", "--site", moved / "site", "check"], directory
-        )
+        output = run([*game_command, "--site", moved / "site", "check"], directory)
         assert '"mock_cycle": "passed"' in output, output
 
     print(

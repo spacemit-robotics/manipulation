@@ -54,8 +54,16 @@ def check(prefix):
     prefix = Path(prefix).resolve()
     layout = json.loads((prefix / ".spacemit-manipulation.json").read_text())
     binary = prefix / layout["bindir"]
+    app = prefix / layout["datadir"] / "dice_arena"
+    # The component and application are released from separate repositories.
+    script_entry = (app / "cup_shake.sh").is_file()
+    cup_command = "cup_shake.sh" if script_entry else "dice-arena"
+    game_command = "dice_arena_service.sh" if script_entry else "dice-arena"
+    foreground = "run" if script_entry else "serve"
+    json_output = ("--json",) if script_entry else ()
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     environment.pop("MANIPULATION_SITE", None)
+    environment.pop("MANIPULATION_PREFIX", None)
     environment.pop("PYTHONPATH", None)
     environment.pop("LD_LIBRARY_PATH", None)
     with tempfile.TemporaryDirectory(prefix="operator commands ") as temporary:
@@ -63,8 +71,9 @@ def check(prefix):
         site, source = root / "site", root / "algorithms"
 
         def command(name, *arguments, expected=0, stdin=None, error=None):
+            executable = ["bash", str(app / name)] if name.endswith(".sh") else [str(binary / name)]
             result = subprocess.run(
-                [str(binary / name), "--site", str(site), *map(str, arguments)],
+                [*executable, "--site", str(site), *map(str, arguments)],
                 cwd=root,
                 env=environment,
                 input=stdin,
@@ -78,7 +87,9 @@ def check(prefix):
                 raise AssertionError(str(arguments) + "\n" + result.stderr)
             return result.stdout
 
-        for name in ("manipulation", "hand-eye", "dice-arena"):
+        if script_entry:
+            assert not (binary / "dice-arena").exists()
+        for name in dict.fromkeys(("manipulation", "hand-eye", cup_command, game_command)):
             assert command(name, "--help").startswith("usage: " + name + " ")
         for operation in (
             "check",
@@ -113,7 +124,13 @@ def check(prefix):
         command("manipulation", "ik", 1, expected=2, error="the following arguments are required")
         command("manipulation", "check", "--profile", "build")
         assert '"status":"succeeded"' in command("manipulation", "demo")
-        assert command("dice-arena", "mock").count('"status": "completed"') == 3
+        if script_entry:
+            mock_summary = command(cup_command, "mock")
+            assert "正在抓杯" in mock_summary and "本轮流程完成" in mock_summary, mock_summary
+            diagnostics = site / "dice_arena/cup_shake.log"
+            assert str(diagnostics) in mock_summary
+            assert diagnostics.read_text().count('"status": "completed"') == 3
+        assert command(cup_command, "mock", *json_output).count('"status": "completed"') == 3
         command("manipulation", "configure", "unknown_model", expected=2, error="available: nero")
         command(
             "manipulation",
@@ -429,18 +446,23 @@ def check(prefix):
             "    return json.loads(Path(path).read_text())\n"
             "def validate(config):\n    return config['green_cup']\n",
         )
-        command("dice-arena", "cycle", expected=2)
+        command(cup_command, "cycle", expected=2)
         command(
-            "dice-arena", "--source", source, "configure", expected=2
+            cup_command, "--source", source, "configure", expected=2
         )  # No site pipeline before `apply`.
         write(site / "green_cup.json", green)  # Normally created by `calibrate.sh apply`.
         command("manipulation", "use", "so101")  # The application is written for the Nero model.
         command(
-            "dice-arena", "--source", source, "configure", expected=2, error="manipulation use nero"
+            cup_command,
+            "--source",
+            source,
+            "configure",
+            expected=2,
+            error="manipulation use nero",
         )
         command("manipulation", "use", "mock")
-        command("dice-arena", "--source", source, "configure")
-        command("dice-arena", "--source", source, "configure", expected=1)
+        command(cup_command, "--source", source, "configure")
+        command(cup_command, "--source", source, "configure", expected=1)
         application = json.loads((site / "cup_application.json").read_text())
         assert application["device_plan"] == "mock/device.yaml", (
             application
@@ -453,28 +475,31 @@ def check(prefix):
         for key in ("executable", "device_plan", "policy_library"):
             application[key] = str((mock.parent / application[key]).resolve())
         write(site / "cup_application.json", application)
-        command("dice-arena", "inspect")
-        assert command("dice-arena", "cycle").count('"status": "completed"') == 3
-        assert '"at_home": true' in command("dice-arena", "home")  # Home needs no camera.
+        command(cup_command, "inspect")
+        assert command(cup_command, "cycle", *json_output).count('"status": "completed"') == 3
+        assert '"at_home": true' in command(cup_command, "home", *json_output)  # No camera.
 
         # The game runs from the installation: no game source, staging or copy.
-        command("dice-arena", "stage", expected=2)
-        command("dice-arena", "serve", "--allow-motion", expected=2)  # Removed opt-in.
+        if script_entry:
+            assert "游戏服务未运行" in command(game_command, "status")
+            assert json.loads(command(game_command, "status", "--json"))["running"] is False
+        command(game_command, "stage", expected=2)
+        command(game_command, foreground, "--allow-motion", expected=2)  # Removed opt-in.
         game = prefix / layout["datadir"] / "dice_arena/game"
         if not (
             game / "vision/yolov8_objdetect/bin/yolov8_camera"
         ).is_file():  # Built on the K3 only.
-            command("dice-arena", "serve", expected=2)
-        assert '"mock_cycle": "passed"' in command("dice-arena", "check")
+            command(game_command, foreground, expected=2)
+        assert '"mock_cycle": "passed"' in command(game_command, "check")
         # The component tool reads the site's application without any environment variable.
-        listed = json.loads(command("dice-arena", "component", "list"))["components"]
+        listed = json.loads(command(game_command, "component", "list"))["components"]
         assert {"robot_arm_spacemit", "tts_moss_nano"} <= {item["id"] for item in listed}, listed
-        selected = command("dice-arena", "component", "selected", "robot_arm")
+        selected = command(game_command, "component", "selected", "robot_arm")
         assert selected.strip() == "robot_arm_spacemit", selected
         assert not (site / "arena").exists()
         token = "a" * 32
         command(
-            "dice-arena",
+            game_command,
             "ack-grip",
             token,
             site / "wrong.json",
@@ -482,7 +507,14 @@ def check(prefix):
             "fixture",
             expected=1,
         )
-        command("dice-arena", "ack-grip", token, site / (token + ".json"), "--operator", "fixture")
+        command(
+            game_command,
+            "ack-grip",
+            token,
+            site / (token + ".json"),
+            "--operator",
+            "fixture",
+        )
     print(
         "operator commands: passed (Mock, quality gates, immutable outputs, permissions and "
         "offline app fixtures)"
