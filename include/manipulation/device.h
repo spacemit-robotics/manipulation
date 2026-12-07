@@ -305,6 +305,8 @@ public:
     EffectorCapabilities GetEffectorCapabilities() const;
     /// Enable the arm explicitly; never done implicitly on connection or motion.
     void EnableArm();
+    /// Select position control on an enabled, stationary arm without sending a target.
+    void SelectArmPositionControl();
     /// Release arm torque explicitly; unsupported drivers reject without writing.
     void DisableArm();
     /// Enable the end effector explicitly.

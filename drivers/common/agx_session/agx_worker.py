@@ -42,6 +42,9 @@ RESEND_INTERVAL_RANGE_S = (0.02, 0.2)
 # Modes are switched explicitly, only on change; joint targets sent right after a switch can be
 # ignored, so a short pause follows each switch.
 MODE_SETTLE_S = 0.1
+CAN_CONTROL_MODE = 0x01
+ETHERNET_CONTROL_MODE = 0x03
+POSITION_MODES = (0, 1, 2, 3)
 # Continuous paths: a quintic joint-space profile streamed as small move_js steps (the controller
 # does no smoothing in this mode). Any late tick, large step or stale feedback stops the stream.
 STREAM_HZ = 50
@@ -395,12 +398,9 @@ class AgxConnection:
             or int(status.msg.err_code) != 0
             or any(int(motor.msg.foc_status_code) & 0xBF for motor in motors)
         )  # Bit 6 is enable; every other motor status bit is an abnormal condition.
-        position_mode = int(status.msg.ctrl_mode) == 1 and int(status.msg.mode_feedback) in (
-            0,
-            1,
-            2,
-            3,
-        )
+        control_mode = int(status.msg.ctrl_mode)
+        motion_mode = int(status.msg.mode_feedback)
+        position_mode = control_mode == CAN_CONTROL_MODE and motion_mode in POSITION_MODES
         motion = int(status.msg.motion_status)
         after = tuple(float(item.timestamp) for item in messages)
         wall_now, mono_now = time.time(), time.monotonic_ns()
@@ -426,6 +426,8 @@ class AgxConnection:
             "sample_id": self.sequence,
             "valid": True,
             "enabled": enabled,
+            "control_mode": control_mode,
+            "motion_mode": motion_mode,
             "position_mode": position_mode,
             "moving": self.measured_motion(mono_now / 1e9),
             "controller_moving": motion == 1,
@@ -490,6 +492,53 @@ class AgxConnection:
             self.write(self.robot.set_motion_mode, mode)
             self.mode = mode
             time.sleep(MODE_SETTLE_S)
+
+    def select_position_control(self):
+        """Transfer a stationary Nero from Ethernet position control to CAN MOVE_J."""
+        if self.stream is not None or self.pending is not None:
+            raise RuntimeError("finish the active arm command before selecting CAN control")
+        before = self.sample()
+        if (
+            self.firmware != "1.20"
+            or not before["enabled"]
+            or before["fault"]
+            or before["moving"] is not False
+            or before["controller_moving"]
+        ):
+            raise RuntimeError("CAN handoff requires fresh, enabled and stationary arm feedback")
+        if before["position_mode"]:
+            return
+        if (
+            before["control_mode"] != ETHERNET_CONTROL_MODE
+            or before["motion_mode"] not in POSITION_MODES
+        ):
+            raise RuntimeError("CAN handoff requires Ethernet position control")
+
+        self.mode = None
+        self.set_mode("j")  # The SDK sends only the mode frame, without a joint target.
+        sent_at = time.time()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            state = self.sample()
+            displacement = max(
+                abs(a - b) for a, b in zip(before["joints_rad"], state["joints_rad"])
+            )
+            if (
+                state["fault"]
+                or not state["enabled"]
+                or state["moving"]
+                or displacement > STILL_RAD
+            ):
+                raise RuntimeError("arm stopped satisfying the stationary CAN handoff conditions")
+            if (
+                state["source_time_s"] > sent_at
+                and state["position_mode"]
+                and state["moving"] is False
+                and not state["controller_moving"]
+            ):
+                return
+            time.sleep(0.01)
+        raise RuntimeError("no fresh confirmation of CAN position control")
 
     def enable(self):
         if self.stream is not None:
@@ -953,6 +1002,8 @@ def serve(connection, reader, writer):
                 "enable": connection.enable,
                 "hold": connection.hold,
             }
+            if operation == "select_position_control":
+                dispatch[operation] = connection.select_position_control
             if operation == "connect_effector_transport":
                 dispatch[operation] = connection.connect_effector_transport
             if operation == "effector_read":

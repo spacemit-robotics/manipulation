@@ -175,6 +175,8 @@ public:
     virtual ArmState Diagnose();
     /// Enable the joint motors; default: unsupported.
     virtual void Enable();
+    /// Explicitly select position control without sending a target; default: unsupported.
+    virtual void SelectPositionControl();
     /// Release torque explicitly; default: rejected without a write.
     virtual void Disable();
     /// Accept a point target; returns on acceptance, not completion.

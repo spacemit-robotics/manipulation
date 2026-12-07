@@ -1,5 +1,6 @@
 # Copyright (C) 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: N999
 """TEST FIXTURE ONLY. No CAN, no production fallback. Exercises the real worker adapter."""
 
 import json
@@ -28,6 +29,7 @@ class FakeRobot:
     def __init__(self, config):
         self.channel = config["channel"]
         self.mode = self.channel.split("_")[-1]
+        self.control_mode = 3 if self.mode in ("ethernet", "noack") else 1
         self.position = [0.0] * 7
         self.automatic_mode, self.limits_enabled = True, False
         self._parser = Node()
@@ -78,7 +80,7 @@ class FakeRobot:
             timestamp=stamp,
             msg=Node(
                 arm_status=0,
-                ctrl_mode=1,
+                ctrl_mode=self.control_mode,
                 motion_status=int(getattr(self, "not_reached", False) and self.position[0] == 0),
                 err_code=int(mode == "fault"),
                 mode_feedback=6 if mode == "mode" else 1,
@@ -96,7 +98,18 @@ class FakeRobot:
         ]
 
     def record(self, operation, **values):
-        if self.mode in ("recover", "stall", "hnofb", "drop", "path", "offset", "nreach", "lag"):
+        if self.mode in (
+            "recover",
+            "stall",
+            "hnofb",
+            "drop",
+            "path",
+            "offset",
+            "nreach",
+            "lag",
+            "ethernet",
+            "noack",
+        ):
             with (Path(__file__).parent / "recovery-events.jsonl").open(
                 "a", encoding="utf-8"
             ) as stream:
@@ -168,6 +181,9 @@ class FakeRobot:
 
     def set_motion_mode(self, mode):
         self.record("set_motion_mode", mode=mode)
+        if self.mode == "ethernet":
+            self.control_mode = 1
+            self.update()
 
     def get_auto_set_motion_mode_enabled(self):
         return self.automatic_mode
