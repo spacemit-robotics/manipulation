@@ -89,12 +89,12 @@ std::string PortRemedy(const std::string& port) {
     switch (error) {
         case ENOENT:
             reason = "serial port does not exist; the USB adapter is unplugged or the name "
-                     "changed. ";
+                    "changed. ";
             reason += "List candidates with `ls -l /dev/serial/by-id/` and use that full path";
             break;
         case EACCES:
             reason = "serial port is not writable by this user; run `sudo usermod -aG dialout "
-                     "$USER` ";
+                    "$USER` ";
             reason += "and log in again, or use the by-id path which needs no extra rule";
             break;
         case EBUSY:
